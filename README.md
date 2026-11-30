@@ -56,8 +56,31 @@ docker-compose up
 
 | Name | Type | Direction | Description |
 | :--- | :--- | :--- | :--- |
-| `text` | `std_msgs/String` | Subscriber | Incoming text. Aggregated and synthesized at sentence boundaries. |
+| `text` | `std_msgs/String` | Subscriber | Incoming text (plain or JSON). Aggregated and synthesized at sentence boundaries. |
 | `spoken_text` | `std_msgs/String` | Publisher | The text currently being spoken. Published right before playback. |
+
+#### JSON input
+
+Besides plain text, `text` accepts a JSON object to override the voice for one message:
+
+```bash
+ros2 topic pub --once /text std_msgs/msg/String \
+  '{data: "{\"text\": \"Good morning.\", \"language\": \"English\", \"voice_ref_audio\": \"eva_24khz_en.wav\", \"voice_ref_text\": \"voice_ref_text_en.txt\"}"}'
+```
+
+| Field | Required | Description |
+| :--- | :--- | :--- |
+| `text` | yes | Text to synthesize. |
+| `language` | no | Speech language for this message. Validated against the model; unknown values fall back to the `language` parameter. |
+| `voice_ref_audio` | no | Reference audio for this message: wav path, URL, or base64 string (as accepted by Qwen3-TTS). A bare file name is resolved in the package `config` directory. |
+| `voice_ref_text` | no | Transcript for the reference audio: inline text or a file path. `""` disables ICL and uses x-vector-only cloning. Bare file names are resolved in the package `config` directory. |
+
+Semantics:
+
+- Overrides apply to every sentence produced from that message and are not persisted: the next plain-text message uses the node parameters again.
+- If the voice settings change while text is still buffered, the buffer is synthesized first with its own settings, so sentences never mix voices.
+- A JSON object without a string `text` field is dropped with an error log. Payloads that merely start with `{` but are not valid JSON are treated as plain text.
+- If the `control_instructions` parameter is set, it takes precedence over `voice_ref_audio` / `voice_ref_text` for every message.
 
 ---
 

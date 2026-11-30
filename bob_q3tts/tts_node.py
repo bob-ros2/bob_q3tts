@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import queue
 import re
@@ -45,6 +46,8 @@ class TTSnode(Node):
             package_share = get_package_share_directory('bob_q3tts')
         except Exception:
             package_share = ''
+        self.config_dir = os.path.join(package_share, 'config') if package_share else ''
+        self.supported_languages = []
 
         # 1. ROS Parameters - Core
         self.declare_parameter(
@@ -270,6 +273,8 @@ class TTSnode(Node):
 
         # 2. State & Queues
         self.text_buffer = ''
+        # Per-message voice settings that belong to the buffered text.
+        self.buffer_overrides = {}
         self.last_text_time = self.get_clock().now()
         self.text_queue = queue.Queue()
         self.audio_queue = queue.Queue()
@@ -356,8 +361,9 @@ class TTSnode(Node):
             # Validate language
             requested_lang = self.get_parameter('language').value
             supported_langs = self.model.get_supported_languages()
+            self.supported_languages = [lang.lower() for lang in supported_langs]
             if requested_lang.lower() != 'auto':
-                if not any(lang.lower() == requested_lang.lower() for lang in supported_langs):
+                if requested_lang.lower() not in self.supported_languages:
                     self.get_logger().error(
                         f"Unsupported language: '{requested_lang}'. Supported: {supported_langs}"
                     )
@@ -393,13 +399,86 @@ class TTSnode(Node):
                 raise e
         return self.sf
 
+    def _parse_text_message(self, data):
+        """
+        Return (text, overrides) for a plain text or JSON input message.
+
+        A payload that starts with ``{`` and parses as a JSON object is
+        structured input: ``text`` is required, while ``voice_ref_audio``,
+        ``voice_ref_text`` and ``language`` are optional per-message overrides.
+        Every other payload is plain text with no overrides.
+        """
+        payload = data.strip()
+        if payload.startswith('{'):
+            try:
+                obj = json.loads(payload)
+            except json.JSONDecodeError:
+                self.get_logger().warn(
+                    'Message starts with "{" but is not valid JSON; '
+                    'treating it as plain text.')
+            else:
+                if not isinstance(obj, dict):
+                    self.get_logger().error(
+                        'JSON input must be an object; dropping the message.')
+                    return None, {}
+                if not isinstance(obj.get('text'), str):
+                    self.get_logger().error(
+                        'JSON input has no string "text" field; dropping the message.')
+                    return None, {}
+                overrides = {}
+                for key in ('voice_ref_audio', 'voice_ref_text', 'language'):
+                    value = obj.get(key)
+                    if value is None:
+                        continue
+                    if not isinstance(value, str):
+                        self.get_logger().warn(
+                            f'Ignoring non-string JSON field "{key}".')
+                        continue
+                    value = value.strip()
+                    # An empty language falls back to the node parameter. An
+                    # empty voice_ref_text is kept: it disables ICL for the
+                    # message, so x-vector-only cloning is used.
+                    if key == 'language' and not value:
+                        continue
+                    overrides[key] = value
+                unknown = set(obj) - {
+                    'text', 'voice_ref_audio', 'voice_ref_text', 'language'}
+                if unknown:
+                    self.get_logger().warn(
+                        f'Ignoring unknown JSON fields: {sorted(unknown)}')
+                return obj['text'], overrides
+        return data, {}
+
+    def _enqueue_sentence(self, sentence, overrides):
+        """Apply substitutions and queue one sentence with its voice settings."""
+        sentence = self._apply_substitutions(sentence.strip())
+        if not sentence:
+            return
+        self.get_logger().info(f"Aggregated sentence: '{sentence}'")
+        self.text_queue.put((sentence, dict(overrides)))
+
+    def _enqueue_buffer(self, overrides):
+        """Queue the buffered text as one sentence. Caller must hold self.lock."""
+        sentence = self.text_buffer.strip()
+        self.text_buffer = ''
+        if sentence:
+            self._enqueue_sentence(sentence, overrides)
+
     def text_callback(self, msg):
         """Aggregate incoming words/text into sentences based on delimiters."""
         delimiters = self.get_parameter('sentence_delimiters').value
-        input_text = msg.data
+        input_text, overrides = self._parse_text_message(msg.data)
+        if input_text is None:
+            return
 
         with self.lock:
             self.last_text_time = self.get_clock().now()
+
+            # Buffered text must not inherit another message's voice settings.
+            if overrides != self.buffer_overrides:
+                self._enqueue_buffer(self.buffer_overrides)
+                self.buffer_overrides = overrides
+
             self.text_buffer += input_text
 
             # Bypass aggregation completely if delimiters list is empty
@@ -441,11 +520,7 @@ class TTSnode(Node):
                 self.text_buffer = self.text_buffer[split_point:]
 
                 if sentence:
-                    # Apply regex filters
-                    sentence = self._apply_substitutions(sentence)
-                    if sentence:
-                        self.get_logger().info(f"Aggregated sentence: '{sentence}'")
-                        self.text_queue.put(sentence)
+                    self._enqueue_sentence(sentence, self.buffer_overrides)
 
     def flush_timer_callback(self):
         """Flush the text buffer if the timeout has passed."""
@@ -460,14 +535,7 @@ class TTSnode(Node):
             now = self.get_clock().now()
             diff = (now - self.last_text_time).nanoseconds / 1e6
             if diff > timeout_ms:
-                sentence = self.text_buffer.strip()
-                if sentence:
-                    # Apply regex filters
-                    sentence = self._apply_substitutions(sentence)
-                    if sentence:
-                        self.get_logger().info(f"Aggregated sentence: '{sentence}'")
-                        self.text_queue.put(sentence)
-                self.text_buffer = ''
+                self._enqueue_buffer(self.buffer_overrides)
 
     def _apply_substitutions(self, text):
         """Apply regex-based substitutions to the text."""
@@ -490,29 +558,74 @@ class TTSnode(Node):
 
         return text.strip()
 
+    def _resolve_ref_audio(self, value):
+        """Resolve a reference audio path, allowing package config file names."""
+        if not value or os.path.isabs(value) or os.path.isfile(value):
+            return value
+        candidate = os.path.join(self.config_dir, value) if self.config_dir else ''
+        if candidate and os.path.isfile(candidate):
+            return candidate
+        return value
+
+    def _resolve_ref_text(self, value):
+        """Resolve a transcript file path or pass inline transcript text through."""
+        if not value:
+            return ''
+        value = value.strip()
+        if not value:
+            return ''
+        path = value
+        if not os.path.isfile(path) and self.config_dir and not os.path.isabs(path):
+            candidate = os.path.join(self.config_dir, path)
+            if os.path.isfile(candidate):
+                path = candidate
+        if os.path.isfile(path):
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    return f.read().strip()
+            except OSError as e:
+                self.get_logger().error(f'Failed to read ref_text {path}: {e}')
+                return ''
+        if os.path.isabs(value) or value.endswith('.txt'):
+            self.get_logger().error(
+                f'Voice reference transcript file not found: {value}')
+            return ''
+        return value
+
+    def _resolve_language(self, value):
+        """Validate a per-message language, falling back to the node default."""
+        default = self.get_parameter('language').value
+        if not value:
+            return default
+        if self.supported_languages and value.lower() not in self.supported_languages:
+            self.get_logger().warn(
+                f"Unsupported language '{value}' for this message; "
+                f"using '{default}'.")
+            return default
+        return value
+
     def tts_loop(self):
         """Process the text queue and generate audio."""
         while rclpy.ok():
             try:
                 # Wait for text with a timeout to allow checking rclpy.ok()
-                text = self.text_queue.get(timeout=1.0)
+                text, overrides = self.text_queue.get(timeout=1.0)
 
                 # Resolve parameters per-request to enable live tuning
-                ref_audio = self.get_parameter('voice_ref_audio').value
-                ref_text_param = self.get_parameter('voice_ref_text').value
-                language = self.get_parameter('language').value
+                ref_audio = overrides.get('voice_ref_audio') or self.get_parameter(
+                    'voice_ref_audio').value
+                if 'voice_ref_text' in overrides:
+                    ref_text_param = overrides['voice_ref_text']
+                else:
+                    ref_text_param = self.get_parameter('voice_ref_text').value
+                language = self._resolve_language(overrides.get('language'))
 
-                # Resolve ref_text if it's a file path
-                ref_text = ref_text_param
-                if ref_text and (os.path.isfile(ref_text) or ref_text.startswith('/')):
-                    try:
-                        if os.path.isfile(ref_text):
-                            with open(ref_text, 'r') as f:
-                                ref_text = f.read().strip()
-                    except Exception as e:
-                        self.get_logger().error(f'Failed to read ref_text {ref_text_param}: {e}')
-                        ref_text = ''
+                ref_audio = self._resolve_ref_audio(ref_audio)
+                ref_text = self._resolve_ref_text(ref_text_param)
 
+                if overrides:
+                    self.get_logger().info(
+                        f'Using message overrides: {sorted(overrides)}')
                 self.get_logger().info(f"Generating audio for: '{text}' (Language: {language})")
                 start_time = time.time()
 
